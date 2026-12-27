@@ -154,6 +154,143 @@ macro_rules! suite {
 				}
 			}
 
+			/// the same pair with the strict upper triangles poisoned, so only the
+			/// lower triangles may be read
+			fn lower_only(
+				a: &Mat<$scalar>,
+				b: &Mat<$scalar>,
+			) -> (Mat<$scalar>, Mat<$scalar>) {
+				let (mut lower_a, mut lower_b) = (a.clone(), b.clone());
+				for j in 0..a.nrows() {
+					for i in 0..j {
+						lower_a[(i, j)] = make(7.0, 3.0);
+						lower_b[(i, j)] = make(-4.0, 2.0);
+					}
+				}
+				(lower_a, lower_b)
+			}
+
+			/// compare the values-only spectrum with the eigenvector path
+			fn check_values(
+				eig: &SelfAdjointGeneralizedEigen<$scalar>,
+				values: &[<$scalar as ComplexField>::Real],
+				n: usize,
+			) {
+				assert_eq!(values.len(), n);
+				let vmax = eig
+					.values()
+					.iter()
+					.fold(0.0f64, |m, v| m.max(real(v.clone()).abs()));
+				for (x, y) in eig.values().iter().zip(values.iter()) {
+					let (x, y) = (real(x.clone()), real(y.clone()));
+					assert!(
+						(x - y).abs() <= 4.0 * n as f64 * f64::EPSILON * vmax,
+						"n = {n}: {x:?} vs {y:?}"
+					);
+				}
+			}
+
+			/// check the residual and B-orthonormality of one solve at size `n`
+			fn check_solve(
+				a: MatRef<'_, $scalar>,
+				b: MatRef<'_, $scalar>,
+				eig: &SelfAdjointGeneralizedEigen<$scalar>,
+				n: usize,
+				width: usize,
+			) {
+				let residual = residual(a, b, eig);
+				let u = eig.U();
+				let gram = &u.adjoint() * (b * u);
+				let orthogonality = (&gram - Mat::<$scalar>::identity(n, n))
+					.norm_l2()
+					/ (n as f64).sqrt();
+				eprintln!(
+					"{} n={n} width={width}: residual={residual:e}, \
+					 B-orthogonality={orthogonality:e}",
+					stringify!($scalar)
+				);
+				assert!(
+					residual < 1e-11,
+					"n={n} width={width}: residual {residual:e}"
+				);
+				assert!(
+					orthogonality < 1e-11,
+					"n={n} width={width}: B-orthogonality {orthogonality:e}"
+				);
+			}
+
+			/// both sides of the one-thread threshold
+			#[test]
+			fn reduction_threshold_one_thread() {
+				for n in [383, 384] {
+					let (a, b) = pair(n);
+					let (lower_a, lower_b) = lower_only(&a, &b);
+					let eig = lower_a
+						.self_adjoint_generalized_eigen(&lower_b, Par::Seq)
+						.unwrap();
+					check_solve(a.as_ref(), b.as_ref(), &eig, n, 1);
+					let values = lower_a
+						.self_adjoint_generalized_eigenvalues(
+							&lower_b,
+							Par::Seq,
+						)
+						.unwrap();
+					check_values(&eig, &values, n);
+				}
+			}
+
+			/// both sides of the two-to-four-thread threshold
+			#[cfg(feature = "threadteam")]
+			#[test]
+			fn reduction_threshold_four_threads() {
+				colmat::team::with_team(4, |mut par| {
+					for n in [511, 512] {
+						let (a, b) = pair(n);
+						let (lower_a, lower_b) = lower_only(&a, &b);
+						let eig = lower_a
+							.self_adjoint_generalized_eigen(
+								&lower_b,
+								par.reborrow(),
+							)
+							.unwrap();
+						check_solve(a.as_ref(), b.as_ref(), &eig, n, 4);
+						let values = lower_a
+							.self_adjoint_generalized_eigenvalues(
+								&lower_b,
+								par.reborrow(),
+							)
+							.unwrap();
+						check_values(&eig, &values, n);
+					}
+				});
+			}
+
+			/// both sides of the more-than-four-thread threshold
+			#[cfg(feature = "threadteam")]
+			#[test]
+			fn reduction_threshold_eight_threads() {
+				colmat::team::with_team(8, |mut par| {
+					for n in [1023, 1024] {
+						let (a, b) = pair(n);
+						let (lower_a, lower_b) = lower_only(&a, &b);
+						let eig = lower_a
+							.self_adjoint_generalized_eigen(
+								&lower_b,
+								par.reborrow(),
+							)
+							.unwrap();
+						check_solve(a.as_ref(), b.as_ref(), &eig, n, 8);
+						let values = lower_a
+							.self_adjoint_generalized_eigenvalues(
+								&lower_b,
+								par.reborrow(),
+							)
+							.unwrap();
+						check_values(&eig, &values, n);
+					}
+				});
+			}
+
 			#[test]
 			fn non_positive_definite_is_an_error() {
 				let a = Mat::<$scalar>::identity(4, 4);
