@@ -3,6 +3,16 @@
 The ledger of the experiments this fork runs. It records the diff against
 upstream `faer`.
 
+## Partial-pivot LU solve into a separate output
+
+- **API**: `linalg::lu::partial_pivoting::solve::solve_into` permutes an immutable
+  RHS directly into caller storage and shares both triangular solves with the
+  in-place path. This removes the RHS-sized permutation scratch for this use
+  case. The downstream single-thread probe is preliminary. Campaign acceptance
+  remains open. The code uses existing colmat routines. The separate vendor
+  comparison used public APIs only, with no vendor or LAPACK source consulted.
+  [Record](docs/worklogs/2026-12-28-partial-lu-solve-into.md).
+
 ## Pending: tall tiny-`k, n` matmul dispatch past the volume-only `nano_gemm` gate (#438)
 
 - **EXPERIMENT (local non-campaign scans on i9-13900HX AVX2, Ryzen AI 9 HX 470 AVX-512, and Apple M5 Max aarch64; quiet-host campaign acceptance open)**:
