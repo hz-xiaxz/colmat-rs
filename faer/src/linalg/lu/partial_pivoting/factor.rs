@@ -215,13 +215,13 @@ fn factor_panel<I: Index, T: ComplexField>(
 		bool,
 	) -> usize,
 ) -> usize {
-	let mut matrix = matrix;
+	let mut matrix = matrix.try_as_col_major_mut().unwrap();
 	let m = matrix.nrows();
 	let mut n_trans = 0;
 	let mut imax = {
 		let (col, _) =
 			matrix.rb_mut().get_mut(.., start..end).split_at_col_mut(1);
-		let col = col.col_mut(0).try_as_col_major_mut().unwrap();
+		let col = col.col_mut(0);
 		let empty = MatMut::from_column_major_slice_mut(&mut [], m, 0)
 			.try_as_col_major_mut()
 			.unwrap();
@@ -231,7 +231,11 @@ fn factor_panel<I: Index, T: ComplexField>(
 		let row = j - start;
 		trans[row] = I::truncate(imax - row);
 		if imax != row {
-			swap_rows_idx(matrix.rb_mut(), row, imax);
+			// The view already has contiguous columns. Swap in each
+			// slice, including the columns outside the active panel.
+			for col in matrix.rb_mut().col_iter_mut() {
+				col.as_slice_mut().swap(row, imax);
+			}
 			n_trans += 1;
 		}
 		let panel = matrix.rb_mut().get_mut(.., j..end);
@@ -255,13 +259,7 @@ fn factor_panel<I: Index, T: ComplexField>(
 			}
 		}
 		let urow = top.row(row).subcols(1, end - j - 1);
-		let next = step(
-			lhs.col_mut(0).try_as_col_major_mut().unwrap(),
-			rest.try_as_col_major_mut().unwrap(),
-			urow,
-			inv,
-			false,
-		);
+		let next = step(lhs.col_mut(0), rest, urow, inv, false);
 		imax = row + 1 + next;
 	}
 	n_trans
@@ -2436,6 +2434,7 @@ mod tests {
 						};
 					}
 				}
+				let original = a.clone();
 				let mut b = a.clone();
 				let (mut ta, mut tb) = (vec![0usize; w], vec![0usize; w]);
 				let na = lu_in_place_unblocked_simd(
@@ -2464,6 +2463,17 @@ mod tests {
 				core::assert_eq!(ta[0], 7);
 				core::assert_eq!(ta, tb);
 				core::assert_eq!(na, nb);
+				// Both leaves share row swaps. Replay the recorded pivots
+				// independently on the untouched columns on either side.
+				for j in [0, 1, start + w, start + w + 1] {
+					let range = j * ld..(j + 1) * ld;
+					let mut expected = original[range.clone()].to_vec();
+					for (i, &offset) in ta.iter().enumerate() {
+						core::assert!(i + offset < m);
+						expected.swap(i, i + offset);
+					}
+					core::assert_eq!(&a[range], expected.as_slice());
+				}
 				for (x, y) in a.iter().zip(&b) {
 					core::assert_eq!(x.to_bits(), y.to_bits());
 				}

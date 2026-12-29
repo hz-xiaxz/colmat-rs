@@ -22,7 +22,8 @@ upstream `faer`.
 ## Pending experiment with short f64 partial-pivot LU panels
 
 - **EXPERIMENT**. A runtime AVX-512F leaf keeps short contiguous columns
-  in registers. It reuses the existing panel loop and pivot rules.
+  in registers. The shared real SIMD loop swaps full rows through
+  contiguous column slices and retains the existing pivot rules.
   The candidate has only single-thread diagnostic evidence. Campaign
   acceptance remains open. No vendor or LAPACK source was used.
   [Record](docs/worklogs/2026-12-29-short-f64-lu.md).
