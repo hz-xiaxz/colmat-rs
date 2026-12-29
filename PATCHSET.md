@@ -19,6 +19,14 @@ upstream `faer`.
   span boundary bit for bit for `f64` and `c64`, with `f32` covering the new dispatch branches.
   [Record](docs/worklogs/2026-12-29-triangular-solve-f-order-column-split-512.md).
 
+## Pending experiment with short f64 partial-pivot LU panels
+
+- **EXPERIMENT**. A runtime AVX-512F leaf keeps short contiguous columns
+  in registers. It reuses the existing panel loop and pivot rules.
+  The candidate has only single-thread diagnostic evidence. Campaign
+  acceptance remains open. No vendor or LAPACK source was used.
+  [Record](docs/worklogs/2026-12-29-short-f64-lu.md).
+
 ## Partial-pivot LU solve into a separate output
 
 - **API**: `linalg::lu::partial_pivoting::solve::solve_into` permutes an immutable

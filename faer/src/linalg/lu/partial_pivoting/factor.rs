@@ -1,3 +1,5 @@
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+mod short;
 use crate::internal_prelude::*;
 use crate::perm::swap_rows_idx;
 use crate::{assert, debug_assert};
@@ -175,6 +177,44 @@ fn lu_in_place_unblocked_simd<I: Index, T: ComplexField>(
 	end: usize,
 	trans: &mut [I],
 ) -> usize {
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	let mut matrix = matrix;
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	if short::eligible(matrix.nrows(), end - start)
+		&& crate::hacks::nonstatic_typeid::<T>()
+			== core::any::TypeId::of::<f64>()
+		&& std::is_x86_feature_detected!("avx512f")
+	{
+		// SAFETY: the type check makes this a reborrow of the same f64
+		// view. The feature check covers the entire specialized panel.
+		let count = unsafe {
+			short::factor(
+				crate::hacks::coerce(matrix.rb_mut()),
+				start,
+				end,
+				trans,
+			)
+		};
+		if let Some(count) = count {
+			return count;
+		}
+	}
+	factor_panel(matrix, start, end, trans, leaf_step_simd)
+}
+
+fn factor_panel<I: Index, T: ComplexField>(
+	matrix: MatMut<'_, T>,
+	start: usize,
+	end: usize,
+	trans: &mut [I],
+	step: impl Fn(
+		ColMut<'_, T, usize, ContiguousFwd>,
+		MatMut<'_, T, usize, usize, ContiguousFwd>,
+		RowRef<'_, T, usize>,
+		Option<T>,
+		bool,
+	) -> usize,
+) -> usize {
 	let mut matrix = matrix;
 	let m = matrix.nrows();
 	let mut n_trans = 0;
@@ -185,7 +225,7 @@ fn lu_in_place_unblocked_simd<I: Index, T: ComplexField>(
 		let empty = MatMut::from_column_major_slice_mut(&mut [], m, 0)
 			.try_as_col_major_mut()
 			.unwrap();
-		leaf_step_simd(col, empty, RowRef::from_slice(&[]), None, true)
+		step(col, empty, RowRef::from_slice(&[]), None, true)
 	};
 	for j in start..end {
 		let row = j - start;
@@ -215,7 +255,7 @@ fn lu_in_place_unblocked_simd<I: Index, T: ComplexField>(
 			}
 		}
 		let urow = top.row(row).subcols(1, end - j - 1);
-		let next = leaf_step_simd(
+		let next = step(
 			lhs.col_mut(0).try_as_col_major_mut().unwrap(),
 			rest.try_as_col_major_mut().unwrap(),
 			urow,
@@ -2357,6 +2397,139 @@ mod tests {
 		simd_leaf_picks_the_scalar_pivots_for::<f64>(|x| x);
 		simd_leaf_picks_the_scalar_pivots_for::<f32>(|x| x as f32);
 	}
+	#[test]
+	fn short_f64_panels_match_the_generic_leaf() {
+		// Exercise vector tails down to zero rows, nonzero panel offsets,
+		// ties across registers (row 7 before lane 0 of the next register),
+		// signed zeros, a subnormal pivot, and exceptional input.
+		for (m, w) in [
+			(16, 16),
+			(17, 17),
+			(23, 8),
+			(23, 23),
+			(24, 8),
+			(32, 8),
+			(32, 12),
+			(33, 7),
+			(33, 8),
+			(41, 9),
+			(50, 16),
+			(63, 63),
+			(64, 64),
+			(65, 8),
+		] {
+			let ld = m + 3;
+			let start = 2;
+			for special in [0.0, f64::NAN, f64::INFINITY, f64::MAX] {
+				let mut a = vec![-73.5; ld * (w + 4)];
+				for j in 0..w + 4 {
+					for i in 0..m {
+						a[i + j * ld] = match j {
+							2 if i == 7 => -2.0,
+							2 if i == 8 || i == m - 1 => 2.0,
+							2 => 0.0,
+							3 if i == 1 => f64::from_bits(3),
+							3 => f64::from_bits(1),
+							4 => -0.0,
+							5 if i == m - 1 => special,
+							_ => ((i * 31 + j * 23 + i * j) % 97) as f64 / 97.0,
+						};
+					}
+				}
+				let mut b = a.clone();
+				let (mut ta, mut tb) = (vec![0usize; w], vec![0usize; w]);
+				let na = lu_in_place_unblocked_simd(
+					MatMut::from_column_major_slice_with_stride_mut(
+						&mut a,
+						m,
+						w + 4,
+						ld,
+					),
+					start,
+					start + w,
+					&mut ta,
+				);
+				let nb = factor_panel(
+					MatMut::from_column_major_slice_with_stride_mut(
+						&mut b,
+						m,
+						w + 4,
+						ld,
+					),
+					start,
+					start + w,
+					&mut tb,
+					leaf_step_simd,
+				);
+				core::assert_eq!(ta[0], 7);
+				core::assert_eq!(ta, tb);
+				core::assert_eq!(na, nb);
+				for (x, y) in a.iter().zip(&b) {
+					core::assert_eq!(x.to_bits(), y.to_bits());
+				}
+			}
+		}
+	}
+
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	#[test]
+	fn short_f64_checks_the_entire_panel_before_writing() {
+		if !std::is_x86_feature_detected!("avx512f") {
+			return;
+		}
+		for value in [f64::NAN, f64::NEG_INFINITY, f64::MAX, 1.0] {
+			let mut a = Mat::<f64>::from_fn(33, 8, |i, j| (1 + i + j) as f64);
+			a[(32, 7)] = value;
+			let orig = a.clone();
+			let mut trans = [usize::MAX; 8];
+			// SAFETY: the CPU check above covers this direct kernel call.
+			let count = unsafe { short::factor(a.as_mut(), 0, 8, &mut trans) };
+			if value == 1.0 {
+				core::assert!(count.is_some());
+				core::assert_eq!(trans[0], 32);
+			} else {
+				core::assert!(count.is_none());
+				core::assert_eq!(trans, [usize::MAX; 8]);
+				for j in 0..8 {
+					for i in 0..33 {
+						core::assert_eq!(
+							a[(i, j)].to_bits(),
+							orig[(i, j)].to_bits()
+						);
+					}
+				}
+			}
+		}
+	}
+
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	#[test]
+	fn short_f64_keeps_small_narrow_leaves_generic() {
+		// Default 23x23 splits into a 16-column block and a 7-column
+		// tail. Its first 8-column leaf is the only one taller than 16.
+		let w = <PartialPivLuParams as Auto<f64>>::auto().recursion_threshold;
+		core::assert_eq!(left_width(23), 16);
+		core::assert_eq!(left_width(16), w);
+		for m in 1..=32 {
+			core::assert!(!short::eligible(m, w));
+		}
+		for (m, n) in [
+			(17, 15),
+			(23, 16),
+			(23, 23),
+			(24, 16),
+			(32, 24),
+			(33, 7),
+			(65, 16),
+		] {
+			core::assert!(!short::eligible(m, n));
+		}
+		for (m, n) in [(17, 16), (18, 18), (25, 16), (33, 8), (50, 16), (63, 8)]
+		{
+			core::assert!(short::eligible(m, n));
+		}
+	}
+
 	#[test]
 	fn f64_default_leaf_factors() {
 		let rt_f64 =
