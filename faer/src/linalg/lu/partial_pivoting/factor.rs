@@ -2489,11 +2489,22 @@ mod tests {
 	#[test]
 	fn short_f64_avx512_matches_the_generic_leaf() {
 		if !std::is_x86_feature_detected!("avx512f") {
+			std::eprintln!("skipped: AVX-512F is unavailable");
 			return;
 		}
 		for (m, w) in [(17, 16), (33, 8), (50, 16), (63, 63)] {
 			core::assert!(short::eligible(m, w));
-			let mut a = Mat::<f64>::from_fn(m, w, |i, j| {
+			// Put distinct row markers on each side of the active panel.
+			let start = 1;
+			let end = start + w;
+			let mut a = Mat::<f64>::from_fn(m, end + 1, |i, j| {
+				if j == 0 {
+					return (i + 1) as f64;
+				}
+				if j == end {
+					return -((i + 1) as f64);
+				}
+				let j = j - start;
 				if j == 0 && (i == 7 || i == 8) {
 					if i == 7 { -2.0 } else { 2.0 }
 				} else {
@@ -2503,14 +2514,23 @@ mod tests {
 			let mut b = a.clone();
 			let (mut ta, mut tb) = (vec![0usize; w], vec![0usize; w]);
 			// SAFETY: the CPU check above covers this direct kernel call.
-			let count = unsafe { short::factor(a.as_mut(), 0, w, &mut ta) };
+			let count =
+				unsafe { short::factor(a.as_mut(), start, end, &mut ta) };
 			let expected =
-				factor_panel(b.as_mut(), 0, w, &mut tb, leaf_step_simd);
+				factor_panel(b.as_mut(), start, end, &mut tb, leaf_step_simd);
 			core::assert_eq!(count, Some(expected));
 			core::assert_eq!(ta[0], 7);
 			core::assert_eq!(ta, tb);
-			for j in 0..w {
-				for i in 0..m {
+			// Check the outer columns independently of the shared swap loop.
+			let mut rows = (0..m).collect::<Vec<_>>();
+			for (i, &offset) in ta.iter().enumerate() {
+				rows.swap(i, i + offset);
+			}
+			for (i, &row) in rows.iter().enumerate() {
+				let marker = (row + 1) as f64;
+				core::assert_eq!(a[(i, 0)], marker);
+				core::assert_eq!(a[(i, end)], -marker);
+				for j in start..end {
 					core::assert_eq!(a[(i, j)].to_bits(), b[(i, j)].to_bits());
 				}
 			}
@@ -2521,6 +2541,7 @@ mod tests {
 	#[test]
 	fn short_f64_checks_the_entire_panel_before_writing() {
 		if !std::is_x86_feature_detected!("avx512f") {
+			std::eprintln!("skipped: AVX-512F is unavailable");
 			return;
 		}
 		let cutoff = f64::from_bits((1023 + 896) << 52);
