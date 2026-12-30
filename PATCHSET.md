@@ -24,8 +24,8 @@ upstream `faer`.
 - **EXPERIMENT**. A runtime AVX-512F leaf keeps short contiguous columns
   in registers. The shared real SIMD loop swaps full rows through
   contiguous column slices and retains the existing pivot rules.
-  Narrow-panel controls at 38 and 39 rows regressed in a single-thread
-  driver. A stricter gate introduced a 63 by 8 regression and was dropped.
+  A page check avoids the masked-tail penalty seen at 38 by 8.
+  Narrow panels and aligned callers still need independent verification.
   Campaign acceptance remains open. No vendor or LAPACK source was used.
   [Record](docs/worklogs/2026-12-29-short-f64-lu.md).
 

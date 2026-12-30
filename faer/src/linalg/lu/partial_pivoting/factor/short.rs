@@ -25,7 +25,7 @@ pub(super) fn factor<I: Index>(
 	trans: &mut [I],
 ) -> Option<usize> {
 	let panel = matrix.rb().get(.., start..end).try_as_col_major()?;
-	if !in_range(panel) {
+	if near_page_end(panel) || !in_range(panel) {
 		return None;
 	}
 	Some(factor_panel(
@@ -35,6 +35,28 @@ pub(super) fn factor<I: Index>(
 		trans,
 		|l, a, u, inv, search| step(l, a, u, inv, search),
 	))
+}
+
+// Masked-off lanes can still be expensive when the 64-byte access
+// extends into a nonresident page. At most seven lanes are inactive.
+// The 4 KiB x86-64 base page is conservative on larger mappings.
+// This is a performance hint only. No access relies on page residency.
+#[inline]
+fn near_page_end(panel: MatRef<'_, f64, usize, usize, ContiguousFwd>) -> bool {
+	const PAGE: usize = 4096;
+	let stride = panel.col_stride();
+	let at_risk = |j| {
+		let end = panel.col(j).as_slice().as_ptr_range().end.addr();
+		end.wrapping_neg() % PAGE < 7 * size_of::<f64>()
+	};
+	// With at most a page between column starts, the range scan
+	// also visits the next page at any interior split. Check only
+	// the column at the highest address in that case.
+	if stride.unsigned_abs() <= PAGE / size_of::<f64>() {
+		at_risk(if stride < 0 { 0 } else { panel.ncols() - 1 })
+	} else {
+		(0..panel.ncols()).any(at_risk)
+	}
 }
 
 // Leave nonfinite data and possible overflow to the original leaf.
@@ -174,5 +196,31 @@ fn update<const V: usize>(
 		0
 	} else {
 		found.trailing_zeros() as usize
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn short_f64_page_edges_in_both_column_orders() {
+		#[repr(align(4096))]
+		struct Pages([f64; 3 * 512]);
+		let data = Pages([0.; 3 * 512]);
+		// The first column ends 32 bytes before a boundary. A dense
+		// second column touches the next page. A distant one skips it.
+		for (stride, risk) in [(38, false), (512, true), (528, true)] {
+			let a = MatRef::from_column_major_slice_with_stride(
+				&data.0[512 - 4 - 38..],
+				38,
+				2,
+				stride,
+			)
+			.try_as_col_major()
+			.unwrap();
+			core::assert_eq!(near_page_end(a), risk);
+			core::assert_eq!(near_page_end(a.reverse_cols()), risk);
+		}
 	}
 }

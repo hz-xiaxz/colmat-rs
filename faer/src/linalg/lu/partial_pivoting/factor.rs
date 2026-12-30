@@ -2485,6 +2485,51 @@ mod tests {
 		}
 	}
 
+	// Place the end of the active panel deterministically, even if the
+	// allocator gives the two direct AVX-512F tests a page-edge address.
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	fn short_f64_at_gap(
+		storage: &mut [f64],
+		m: usize,
+		n: usize,
+		end: usize,
+		gap: usize,
+	) -> MatMut<'_, f64> {
+		let addr = storage.as_ptr().wrapping_add(m * end).addr();
+		let skip = (addr + gap).wrapping_neg() % 4096 / size_of::<f64>();
+		MatMut::from_column_major_slice_mut(
+			&mut storage[skip..skip + m * n],
+			m,
+			n,
+		)
+	}
+
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	#[test]
+	fn short_f64_page_edge_fallback_precedes_writes() {
+		if !std::is_x86_feature_detected!("avx512f") {
+			std::eprintln!("skipped: AVX-512F is unavailable");
+			return;
+		}
+		let mut storage = vec![0.; 38 * 8 + 512];
+		for gap in (0..=72).step_by(8) {
+			let mut a = short_f64_at_gap(&mut storage, 38, 8, 8, gap);
+			a.fill(1.0);
+			let mut trans = [usize::MAX; 8];
+			// SAFETY: the CPU check above covers this direct kernel call.
+			let count = unsafe { short::factor(a.as_mut(), 0, 8, &mut trans) };
+			core::assert_eq!(count.is_some(), gap >= 56);
+			if count.is_none() {
+				core::assert_eq!(trans, [usize::MAX; 8]);
+				for j in 0..8 {
+					for i in 0..38 {
+						core::assert_eq!(a[(i, j)], 1.0);
+					}
+				}
+			}
+		}
+	}
+
 	#[cfg(all(target_arch = "x86_64", feature = "std"))]
 	#[test]
 	fn short_f64_avx512_matches_the_generic_leaf() {
@@ -2497,7 +2542,7 @@ mod tests {
 			// Put distinct row markers on each side of the active panel.
 			let start = 1;
 			let end = start + w;
-			let mut a = Mat::<f64>::from_fn(m, end + 1, |i, j| {
+			let mut b = Mat::<f64>::from_fn(m, end + 1, |i, j| {
 				if j == 0 {
 					return (i + 1) as f64;
 				}
@@ -2511,7 +2556,9 @@ mod tests {
 					((i * 31 + j * 23 + i * j) % 97) as f64 / 97.0
 				}
 			});
-			let mut b = a.clone();
+			let mut storage = vec![0.; m * (end + 1) + 512];
+			let mut a = short_f64_at_gap(&mut storage, m, end + 1, end, 56);
+			a.copy_from(b.as_ref());
 			let (mut ta, mut tb) = (vec![0usize; w], vec![0usize; w]);
 			// SAFETY: the CPU check above covers this direct kernel call.
 			let count =
@@ -2555,9 +2602,12 @@ mod tests {
 			below,
 			1.0,
 		] {
-			let mut a = Mat::<f64>::from_fn(33, 8, |i, j| (1 + i + j) as f64);
-			a[(32, 7)] = value;
-			let orig = a.clone();
+			let mut orig =
+				Mat::<f64>::from_fn(33, 8, |i, j| (1 + i + j) as f64);
+			orig[(32, 7)] = value;
+			let mut storage = vec![0.; 33 * 8 + 512];
+			let mut a = short_f64_at_gap(&mut storage, 33, 8, 8, 56);
+			a.copy_from(orig.as_ref());
 			let mut trans = [usize::MAX; 8];
 			// SAFETY: the CPU check above covers this direct kernel call.
 			let count = unsafe { short::factor(a.as_mut(), 0, 8, &mut trans) };
