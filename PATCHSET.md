@@ -19,7 +19,7 @@ upstream `faer`.
   span boundary bit for bit for `f64` and `c64`, with `f32` covering the new dispatch branches.
   [Record](docs/worklogs/2026-12-29-triangular-solve-f-order-column-split-512.md).
 
-## Pending experiment with short f64 partial-pivot LU panels
+## Pending experiment with short f64 partial-pivot LU panels (#516)
 
 - **EXPERIMENT**. A runtime AVX-512F leaf keeps short contiguous columns
   in registers. The shared real SIMD loop swaps full rows through

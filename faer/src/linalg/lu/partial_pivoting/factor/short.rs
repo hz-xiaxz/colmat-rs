@@ -38,8 +38,10 @@ pub(super) fn factor<I: Index>(
 }
 
 // Leave nonfinite data and possible overflow to the original leaf.
-// At most 64 pivot steps, each with |multiplier| < 2, leave ample
-// headroom below 2^1024 even allowing a factor of four per step.
+// Partial pivoting bounds |multiplier| by one in exact arithmetic.
+// Each update can thus at most double the largest magnitude. Starting
+// below 2^896, at most 64 steps give a bound below 2^960 in exact
+// arithmetic, well below overflow even accounting for rounding.
 #[target_feature(enable = "avx512f")]
 fn in_range(panel: MatRef<'_, f64, usize, usize, ContiguousFwd>) -> bool {
 	let m = panel.nrows();

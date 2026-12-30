@@ -2396,7 +2396,11 @@ mod tests {
 		simd_leaf_picks_the_scalar_pivots_for::<f32>(|x| x as f32);
 	}
 	#[test]
-	fn short_f64_panels_match_the_generic_leaf() {
+	fn short_f64_dispatch_preserves_pivots_and_row_swaps() {
+		// This also runs without AVX-512F. In that case both calls use
+		// the generic step, and the independent pivot replay below
+		// still checks swaps outside the active panel and its padding.
+		// The direct AVX-512F comparison has its own test.
 		// Exercise vector tails down to zero rows, nonzero panel offsets,
 		// ties across registers (row 7 before lane 0 of the next register),
 		// signed zeros, a subnormal pivot, and exceptional input.
@@ -2483,18 +2487,60 @@ mod tests {
 
 	#[cfg(all(target_arch = "x86_64", feature = "std"))]
 	#[test]
+	fn short_f64_avx512_matches_the_generic_leaf() {
+		if !std::is_x86_feature_detected!("avx512f") {
+			return;
+		}
+		for (m, w) in [(17, 16), (33, 8), (50, 16), (63, 63)] {
+			core::assert!(short::eligible(m, w));
+			let mut a = Mat::<f64>::from_fn(m, w, |i, j| {
+				if j == 0 && (i == 7 || i == 8) {
+					if i == 7 { -2.0 } else { 2.0 }
+				} else {
+					((i * 31 + j * 23 + i * j) % 97) as f64 / 97.0
+				}
+			});
+			let mut b = a.clone();
+			let (mut ta, mut tb) = (vec![0usize; w], vec![0usize; w]);
+			// SAFETY: the CPU check above covers this direct kernel call.
+			let count = unsafe { short::factor(a.as_mut(), 0, w, &mut ta) };
+			let expected =
+				factor_panel(b.as_mut(), 0, w, &mut tb, leaf_step_simd);
+			core::assert_eq!(count, Some(expected));
+			core::assert_eq!(ta[0], 7);
+			core::assert_eq!(ta, tb);
+			for j in 0..w {
+				for i in 0..m {
+					core::assert_eq!(a[(i, j)].to_bits(), b[(i, j)].to_bits());
+				}
+			}
+		}
+	}
+
+	#[cfg(all(target_arch = "x86_64", feature = "std"))]
+	#[test]
 	fn short_f64_checks_the_entire_panel_before_writing() {
 		if !std::is_x86_feature_detected!("avx512f") {
 			return;
 		}
-		for value in [f64::NAN, f64::NEG_INFINITY, f64::MAX, 1.0] {
+		let cutoff = f64::from_bits((1023 + 896) << 52);
+		let below = f64::from_bits(cutoff.to_bits() - 1);
+		for value in [
+			f64::NAN,
+			f64::NEG_INFINITY,
+			f64::MAX,
+			-cutoff,
+			cutoff,
+			below,
+			1.0,
+		] {
 			let mut a = Mat::<f64>::from_fn(33, 8, |i, j| (1 + i + j) as f64);
 			a[(32, 7)] = value;
 			let orig = a.clone();
 			let mut trans = [usize::MAX; 8];
 			// SAFETY: the CPU check above covers this direct kernel call.
 			let count = unsafe { short::factor(a.as_mut(), 0, 8, &mut trans) };
-			if value == 1.0 {
+			if value == 1.0 || value == below {
 				core::assert!(count.is_some());
 				core::assert_eq!(trans[0], 32);
 			} else {
