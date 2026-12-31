@@ -3,6 +3,8 @@
 use super::*;
 use core::arch::x86_64::*;
 
+type Panel<'a> = MatRef<'a, f64, usize, usize, ContiguousFwd>;
+
 // Small leaves need a wider panel and a short tail to pay for
 // dispatch and the range scan. Same-binary Xeon scan, change in ns
 // (%): 23x8 +28, 23x16 +24, 17x16 -26, 25x16 -23, 33x8 -21,
@@ -17,8 +19,27 @@ pub(super) fn eligible(rows: usize, cols: usize) -> bool {
 	}
 }
 
+// None leaves the matrix and transpositions untouched for the generic leaf.
+#[inline]
+pub(super) fn try_factor<I: Index, T: ComplexField>(
+	matrix: MatMut<'_, T>,
+	start: usize,
+	end: usize,
+	trans: &mut [I],
+) -> Option<usize> {
+	if !eligible(matrix.nrows(), end - start)
+		|| crate::hacks::nonstatic_typeid::<T>()
+			!= core::any::TypeId::of::<f64>()
+		|| !std::is_x86_feature_detected!("avx512f")
+	{
+		return None;
+	}
+	// SAFETY: T is f64 and the feature check covers the entire panel.
+	unsafe { factor(crate::hacks::coerce(matrix), start, end, trans) }
+}
+
 #[target_feature(enable = "avx512f")]
-pub(super) fn factor<I: Index>(
+fn factor<I: Index>(
 	matrix: MatMut<'_, f64>,
 	start: usize,
 	end: usize,
@@ -42,21 +63,21 @@ pub(super) fn factor<I: Index>(
 // The 4 KiB x86-64 base page is conservative on larger mappings.
 // This is a performance hint only. No access relies on page residency.
 #[inline]
-fn near_page_end(panel: MatRef<'_, f64, usize, usize, ContiguousFwd>) -> bool {
-	const PAGE: usize = 4096;
+fn near_page_end(panel: Panel<'_>) -> bool {
+	const PAGE_BYTES: usize = 4096;
+	const MAX_OVERHANG: usize = 7 * size_of::<f64>();
 	let stride = panel.col_stride();
 	let at_risk = |j| {
 		let end = panel.col(j).as_slice().as_ptr_range().end.addr();
-		end.wrapping_neg() % PAGE < 7 * size_of::<f64>()
+		end.wrapping_neg() % PAGE_BYTES < MAX_OVERHANG
 	};
-	// With at most a page between column starts, the range scan
-	// also visits the next page at any interior split. Check only
-	// the column at the highest address in that case.
-	if stride.unsigned_abs() <= PAGE / size_of::<f64>() {
-		at_risk(if stride < 0 { 0 } else { panel.ncols() - 1 })
-	} else {
-		(0..panel.ncols()).any(at_risk)
+	if stride.unsigned_abs() > PAGE_BYTES / size_of::<f64>() {
+		return (0..panel.ncols()).any(at_risk);
 	}
+	// With at most a page between columns, the range scan visits the
+	// next page at interior splits. Only the highest end is exposed.
+	let last = if stride < 0 { 0 } else { panel.ncols() - 1 };
+	at_risk(last)
 }
 
 // Leave nonfinite data and possible overflow to the original leaf.
@@ -65,7 +86,7 @@ fn near_page_end(panel: MatRef<'_, f64, usize, usize, ContiguousFwd>) -> bool {
 // below 2^896, at most 64 steps give a bound below 2^960 in exact
 // arithmetic, well below overflow even accounting for rounding.
 #[target_feature(enable = "avx512f")]
-fn in_range(panel: MatRef<'_, f64, usize, usize, ContiguousFwd>) -> bool {
+fn in_range(panel: Panel<'_>) -> bool {
 	let m = panel.nrows();
 	if !(8..=64).contains(&m) {
 		return false;

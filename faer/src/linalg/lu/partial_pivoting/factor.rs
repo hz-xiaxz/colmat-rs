@@ -172,34 +172,16 @@ fn leaf_step_simd<T: ComplexField>(
 /// rank one update of the leaf's columns) with the scaling, the update and the next column's search
 /// in one SIMD pass per column, and no `matmul` call per column.
 fn lu_in_place_unblocked_simd<I: Index, T: ComplexField>(
-	matrix: MatMut<'_, T>,
+	mut matrix: MatMut<'_, T>,
 	start: usize,
 	end: usize,
 	trans: &mut [I],
 ) -> usize {
 	#[cfg(all(target_arch = "x86_64", feature = "std"))]
-	let mut matrix = matrix;
-	#[cfg(all(target_arch = "x86_64", feature = "std"))]
-	if short::eligible(matrix.nrows(), end - start)
-		&& crate::hacks::nonstatic_typeid::<T>()
-			== core::any::TypeId::of::<f64>()
-		&& std::is_x86_feature_detected!("avx512f")
-	{
-		// SAFETY: the type check makes this a reborrow of the same f64
-		// view. The feature check covers the entire specialized panel.
-		let count = unsafe {
-			short::factor(
-				crate::hacks::coerce(matrix.rb_mut()),
-				start,
-				end,
-				trans,
-			)
-		};
-		if let Some(count) = count {
-			return count;
-		}
+	if let Some(count) = short::try_factor(matrix.rb_mut(), start, end, trans) {
+		return count;
 	}
-	factor_panel(matrix, start, end, trans, leaf_step_simd)
+	factor_panel(matrix.rb_mut(), start, end, trans, leaf_step_simd)
 }
 
 fn factor_panel<I: Index, T: ComplexField>(
@@ -219,9 +201,7 @@ fn factor_panel<I: Index, T: ComplexField>(
 	let m = matrix.nrows();
 	let mut n_trans = 0;
 	let mut imax = {
-		let (col, _) =
-			matrix.rb_mut().get_mut(.., start..end).split_at_col_mut(1);
-		let col = col.col_mut(0);
+		let col = matrix.rb_mut().col_mut(start);
 		let empty = MatMut::from_column_major_slice_mut(&mut [], m, 0)
 			.try_as_col_major_mut()
 			.unwrap();
@@ -2395,15 +2375,47 @@ mod tests {
 		simd_leaf_picks_the_scalar_pivots_for::<f64>(|x| x);
 		simd_leaf_picks_the_scalar_pivots_for::<f32>(|x| x as f32);
 	}
+
+	// Both implementations share row swaps. Replay the pivots independently
+	// on the columns outside the panel, and compare the factors bit for bit.
+	fn check_short_f64_panel(
+		original: MatRef<'_, f64>,
+		actual: MatRef<'_, f64>,
+		cols: core::ops::Range<usize>,
+		trans: &[usize],
+		count: usize,
+	) {
+		let mut expected = original.to_owned();
+		let mut pivots = vec![0usize; cols.len()];
+		let swaps = factor_panel(
+			expected.as_mut(),
+			cols.start,
+			cols.end,
+			&mut pivots,
+			leaf_step_simd,
+		);
+		core::assert_eq!(count, swaps);
+		core::assert_eq!(trans, pivots);
+		let mut rows = (0..original.nrows()).collect::<Vec<_>>();
+		for (i, &offset) in trans.iter().enumerate() {
+			rows.swap(i, i + offset);
+		}
+		for j in 0..original.ncols() {
+			for (i, &row) in rows.iter().enumerate() {
+				let value = if cols.contains(&j) {
+					expected[(i, j)]
+				} else {
+					original[(row, j)]
+				};
+				core::assert_eq!(actual[(i, j)].to_bits(), value.to_bits());
+			}
+		}
+	}
+
 	#[test]
 	fn short_f64_dispatch_preserves_pivots_and_row_swaps() {
-		// This also runs without AVX-512F. In that case both calls use
-		// the generic step, and the independent pivot replay below
-		// still checks swaps outside the active panel and its padding.
-		// The direct AVX-512F comparison has its own test.
-		// Exercise vector tails down to zero rows, nonzero panel offsets,
-		// ties across registers (row 7 before lane 0 of the next register),
-		// signed zeros, a subnormal pivot, and exceptional input.
+		// Exercise ties across vectors, subnormal pivots, signed zero and
+		// exceptional inputs even on hosts without AVX-512F.
 		for (m, w) in [
 			(16, 16),
 			(17, 17),
@@ -2438,222 +2450,170 @@ mod tests {
 						};
 					}
 				}
-				let original = a.clone();
-				let mut b = a.clone();
-				let (mut ta, mut tb) = (vec![0usize; w], vec![0usize; w]);
-				let na = lu_in_place_unblocked_simd(
+				let mut matrix =
 					MatMut::from_column_major_slice_with_stride_mut(
 						&mut a,
 						m,
 						w + 4,
 						ld,
-					),
+					);
+				let original = matrix.rb().to_owned();
+				let mut trans = vec![0usize; w];
+				let count = lu_in_place_unblocked_simd(
+					matrix.rb_mut(),
 					start,
 					start + w,
-					&mut ta,
+					&mut trans,
 				);
-				let nb = factor_panel(
-					MatMut::from_column_major_slice_with_stride_mut(
-						&mut b,
-						m,
-						w + 4,
-						ld,
-					),
-					start,
-					start + w,
-					&mut tb,
-					leaf_step_simd,
+				core::assert_eq!(trans[0], 7);
+				check_short_f64_panel(
+					original.as_ref(),
+					matrix.rb(),
+					start..start + w,
+					&trans,
+					count,
 				);
-				core::assert_eq!(ta[0], 7);
-				core::assert_eq!(ta, tb);
-				core::assert_eq!(na, nb);
-				// Both leaves share row swaps. Replay the recorded pivots
-				// independently on the untouched columns on either side.
-				for j in [0, 1, start + w, start + w + 1] {
-					let range = j * ld..(j + 1) * ld;
-					let mut expected = original[range.clone()].to_vec();
-					for (i, &offset) in ta.iter().enumerate() {
-						core::assert!(i + offset < m);
-						expected.swap(i, i + offset);
-					}
-					core::assert_eq!(&a[range], expected.as_slice());
-				}
-				for (x, y) in a.iter().zip(&b) {
-					core::assert_eq!(x.to_bits(), y.to_bits());
-				}
-			}
-		}
-	}
-
-	// Place the end of the active panel deterministically, even if the
-	// allocator gives the two direct AVX-512F tests a page-edge address.
-	#[cfg(all(target_arch = "x86_64", feature = "std"))]
-	fn short_f64_at_gap(
-		storage: &mut [f64],
-		m: usize,
-		n: usize,
-		end: usize,
-		gap: usize,
-	) -> MatMut<'_, f64> {
-		let addr = storage.as_ptr().wrapping_add(m * end).addr();
-		let skip = (addr + gap).wrapping_neg() % 4096 / size_of::<f64>();
-		MatMut::from_column_major_slice_mut(
-			&mut storage[skip..skip + m * n],
-			m,
-			n,
-		)
-	}
-
-	#[cfg(all(target_arch = "x86_64", feature = "std"))]
-	#[test]
-	fn short_f64_page_edge_fallback_precedes_writes() {
-		if !std::is_x86_feature_detected!("avx512f") {
-			std::eprintln!("skipped: AVX-512F is unavailable");
-			return;
-		}
-		let mut storage = vec![0.; 38 * 8 + 512];
-		for gap in (0..=72).step_by(8) {
-			let mut a = short_f64_at_gap(&mut storage, 38, 8, 8, gap);
-			a.fill(1.0);
-			let mut trans = [usize::MAX; 8];
-			// SAFETY: the CPU check above covers this direct kernel call.
-			let count = unsafe { short::factor(a.as_mut(), 0, 8, &mut trans) };
-			core::assert_eq!(count.is_some(), gap >= 56);
-			if count.is_none() {
-				core::assert_eq!(trans, [usize::MAX; 8]);
-				for j in 0..8 {
-					for i in 0..38 {
-						core::assert_eq!(a[(i, j)], 1.0);
-					}
+				for col in a.chunks_exact(ld) {
+					core::assert_eq!(&col[m..], &[-73.5; 3]);
 				}
 			}
 		}
 	}
 
 	#[cfg(all(target_arch = "x86_64", feature = "std"))]
-	#[test]
-	fn short_f64_avx512_matches_the_generic_leaf() {
-		if !std::is_x86_feature_detected!("avx512f") {
-			std::eprintln!("skipped: AVX-512F is unavailable");
-			return;
-		}
-		for (m, w) in [(17, 16), (33, 8), (50, 16), (63, 63)] {
-			core::assert!(short::eligible(m, w));
-			// Put distinct row markers on each side of the active panel.
-			let start = 1;
-			let end = start + w;
-			let mut b = Mat::<f64>::from_fn(m, end + 1, |i, j| {
-				if j == 0 {
-					return (i + 1) as f64;
-				}
-				if j == end {
-					return -((i + 1) as f64);
-				}
-				let j = j - start;
-				if j == 0 && (i == 7 || i == 8) {
-					if i == 7 { -2.0 } else { 2.0 }
-				} else {
-					((i * 31 + j * 23 + i * j) % 97) as f64 / 97.0
-				}
-			});
-			let mut storage = vec![0.; m * (end + 1) + 512];
-			let mut a = short_f64_at_gap(&mut storage, m, end + 1, end, 56);
-			a.copy_from(b.as_ref());
-			let (mut ta, mut tb) = (vec![0usize; w], vec![0usize; w]);
-			// SAFETY: the CPU check above covers this direct kernel call.
+	mod short_f64 {
+		use super::*;
+
+		// Choose the active panel's end independently of allocator alignment.
+		// None means the kernel must decline without touching data or pivots.
+		fn check_kernel(
+			input: MatRef<'_, f64>,
+			cols: core::ops::Range<usize>,
+			gap: usize,
+			first_pivot: Option<usize>,
+		) {
+			let (m, n) = (input.nrows(), input.ncols());
+			core::assert!(short::eligible(m, cols.len()));
+			const PAGE: usize = 4096;
+			let mut storage = vec![0.; m * n + PAGE / size_of::<f64>()];
+			let end = storage.as_ptr().wrapping_add(m * cols.end).addr();
+			let skip = (end + gap).wrapping_neg() % PAGE / size_of::<f64>();
+			let mut a = MatMut::from_column_major_slice_mut(
+				&mut storage[skip..skip + m * n],
+				m,
+				n,
+			);
+			a.copy_from(input);
+			let mut trans = vec![usize::MAX; cols.len()];
 			let count =
-				unsafe { short::factor(a.as_mut(), start, end, &mut ta) };
-			let expected =
-				factor_panel(b.as_mut(), start, end, &mut tb, leaf_step_simd);
-			core::assert_eq!(count, Some(expected));
-			core::assert_eq!(ta[0], 7);
-			core::assert_eq!(ta, tb);
-			// Check the outer columns independently of the shared swap loop.
-			let mut rows = (0..m).collect::<Vec<_>>();
-			for (i, &offset) in ta.iter().enumerate() {
-				rows.swap(i, i + offset);
-			}
-			for (i, &row) in rows.iter().enumerate() {
-				let marker = (row + 1) as f64;
-				core::assert_eq!(a[(i, 0)], marker);
-				core::assert_eq!(a[(i, end)], -marker);
-				for j in start..end {
-					core::assert_eq!(a[(i, j)].to_bits(), b[(i, j)].to_bits());
-				}
-			}
-		}
-	}
-
-	#[cfg(all(target_arch = "x86_64", feature = "std"))]
-	#[test]
-	fn short_f64_checks_the_entire_panel_before_writing() {
-		if !std::is_x86_feature_detected!("avx512f") {
-			std::eprintln!("skipped: AVX-512F is unavailable");
-			return;
-		}
-		let cutoff = f64::from_bits((1023 + 896) << 52);
-		let below = f64::from_bits(cutoff.to_bits() - 1);
-		for value in [
-			f64::NAN,
-			f64::NEG_INFINITY,
-			f64::MAX,
-			-cutoff,
-			cutoff,
-			below,
-			1.0,
-		] {
-			let mut orig =
-				Mat::<f64>::from_fn(33, 8, |i, j| (1 + i + j) as f64);
-			orig[(32, 7)] = value;
-			let mut storage = vec![0.; 33 * 8 + 512];
-			let mut a = short_f64_at_gap(&mut storage, 33, 8, 8, 56);
-			a.copy_from(orig.as_ref());
-			let mut trans = [usize::MAX; 8];
-			// SAFETY: the CPU check above covers this direct kernel call.
-			let count = unsafe { short::factor(a.as_mut(), 0, 8, &mut trans) };
-			if value == 1.0 || value == below {
-				core::assert!(count.is_some());
-				core::assert_eq!(trans[0], 32);
+				short::try_factor(a.rb_mut(), cols.start, cols.end, &mut trans);
+			if let Some(first) = first_pivot {
+				core::assert_eq!(trans[0], first);
+				check_short_f64_panel(
+					input,
+					a.rb(),
+					cols,
+					&trans,
+					count.unwrap(),
+				);
 			} else {
 				core::assert!(count.is_none());
-				core::assert_eq!(trans, [usize::MAX; 8]);
-				for j in 0..8 {
-					for i in 0..33 {
+				core::assert!(trans.iter().all(|&p| p == usize::MAX));
+				for j in 0..n {
+					for i in 0..m {
 						core::assert_eq!(
 							a[(i, j)].to_bits(),
-							orig[(i, j)].to_bits()
+							input[(i, j)].to_bits()
 						);
 					}
 				}
 			}
 		}
-	}
 
-	#[cfg(all(target_arch = "x86_64", feature = "std"))]
-	#[test]
-	fn short_f64_keeps_small_narrow_leaves_generic() {
-		// Default 23x23 splits into a 16-column block and a 7-column
-		// tail. Its first 8-column leaf is the only one taller than 16.
-		let w = <PartialPivLuParams as Auto<f64>>::auto().recursion_threshold;
-		core::assert_eq!(left_width(23), 16);
-		core::assert_eq!(left_width(16), w);
-		for m in 1..=32 {
-			core::assert!(!short::eligible(m, w));
+		fn available() -> bool {
+			let available = std::is_x86_feature_detected!("avx512f");
+			if !available {
+				std::eprintln!("skipped: AVX-512F is unavailable");
+			}
+			available
 		}
-		for (m, n) in [
-			(17, 15),
-			(23, 16),
-			(23, 23),
-			(24, 16),
-			(32, 24),
-			(33, 7),
-			(65, 16),
-		] {
-			core::assert!(!short::eligible(m, n));
+
+		#[test]
+		fn page_edge_fallback_precedes_writes() {
+			if !available() {
+				return;
+			}
+			let a = Mat::from_fn(38, 8, |i, j| (1 + i + j) as f64);
+			for gap in (0..=72).step_by(8) {
+				check_kernel(a.as_ref(), 0..8, gap, (gap >= 56).then_some(37));
+			}
 		}
-		for (m, n) in [(17, 16), (18, 18), (25, 16), (33, 8), (50, 16), (63, 8)]
-		{
-			core::assert!(short::eligible(m, n));
+
+		#[test]
+		fn avx512_matches_the_generic_leaf() {
+			if !available() {
+				return;
+			}
+			for (m, w) in [(17, 16), (33, 8), (50, 16), (63, 63)] {
+				// Tie across vectors and put row markers on both sides.
+				let a = Mat::from_fn(m, w + 2, |i, j| match j {
+					0 => (i + 1) as f64,
+					j if j == w + 1 => -((i + 1) as f64),
+					1 if i == 7 => -2.0,
+					1 if i == 8 => 2.0,
+					_ => ((i * 31 + (j - 1) * (23 + i)) % 97) as f64 / 97.0,
+				});
+				check_kernel(a.as_ref(), 1..w + 1, 56, Some(7));
+			}
+		}
+
+		#[test]
+		fn checks_the_entire_panel_before_writing() {
+			if !available() {
+				return;
+			}
+			let cutoff = f64::from_bits((1023 + 896) << 52);
+			let below = f64::from_bits(cutoff.to_bits() - 1);
+			let mut a = Mat::from_fn(33, 8, |i, j| (1 + i + j) as f64);
+			for value in
+				[f64::NAN, f64::NEG_INFINITY, f64::MAX, -cutoff, cutoff]
+			{
+				a[(32, 7)] = value;
+				check_kernel(a.as_ref(), 0..8, 56, None);
+			}
+			for value in [below, 1.0] {
+				a[(32, 7)] = value;
+				check_kernel(a.as_ref(), 0..8, 56, Some(32));
+			}
+		}
+
+		#[test]
+		fn keeps_small_narrow_leaves_generic() {
+			// Default 23x23 splits into a 16-column block and a 7-column
+			// tail. Its first 8-column leaf is the only one taller than 16.
+			let w =
+				<PartialPivLuParams as Auto<f64>>::auto().recursion_threshold;
+			core::assert_eq!(left_width(23), 16);
+			core::assert_eq!(left_width(16), w);
+			for m in 1..=32 {
+				core::assert!(!short::eligible(m, w));
+			}
+			for (m, n) in [
+				(17, 15),
+				(23, 16),
+				(23, 23),
+				(24, 16),
+				(32, 24),
+				(33, 7),
+				(65, 16),
+			] {
+				core::assert!(!short::eligible(m, n));
+			}
+			for (m, n) in
+				[(17, 16), (18, 18), (25, 16), (33, 8), (50, 16), (63, 8)]
+			{
+				core::assert!(short::eligible(m, n));
+			}
 		}
 	}
 
